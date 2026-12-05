@@ -329,7 +329,8 @@ SUBJECTS.forEach(s => {
 let S = {
   sid: null, mode: "subject", ch: null, idx: 0,
   answered: false, sel: null, inputs: null, shown: false,
-  filter: new Set(), wrong: new Set(), starred: new Set(), history: {}, cache: null
+  filter: new Set(), wrong: new Set(), starred: new Set(), history: {}, cache: null,
+  pinned: null
 };
 
 function subject() { return SUBJECTS.find(s => s.id === S.sid) || null; }
@@ -353,6 +354,7 @@ function loadSubject(sid) {
   const s = subject();
   S.filter = new Set(s ? s.types : TYPE_ORDER);
   S.ch = null; S.idx = 0; S.answered = false; S.sel = null; S.inputs = null; S.shown = false; S.cache = null;
+  S.pinned = null;
   try { localStorage.setItem(LAST_KEY, sid); } catch (e) {}
 }
 function readStore(sid) {
@@ -376,8 +378,8 @@ function pool() {
   if (!s) return [];
   let base;
   if (S.mode === "chapter") base = (s.chapters.find(c => c.id === S.ch) || { qs: [] }).qs;
-  else if (S.mode === "wrong") base = s.all.filter(q => S.wrong.has(q.id));
-  else if (S.mode === "starred") base = s.all.filter(q => S.starred.has(q.id));
+  else if (S.mode === "wrong") base = s.all.filter(q => S.wrong.has(q.id) || q.id === S.pinned);
+  else if (S.mode === "starred") base = s.all.filter(q => S.starred.has(q.id) || q.id === S.pinned);
   else if (S.mode === "random") {
     if (!S.cache || !S.cache.length) S.cache = shuffle(s.all.slice());
     base = S.cache;
@@ -405,6 +407,15 @@ function segReadout(n, digits) { return String(n).padStart(digits, "0").split(""
 /* ---------- helpers ---------- */
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function norm(s) { return String(s || "").replace(/[\s,，、;；:：]/g, "").toLowerCase(); }
+// 平台经常把多个可接受答案用 ; / ； 串在一起，任意一个都算对
+function blankMatch(input, answer) {
+  const v = norm(input);
+  if (!v) return false;
+  const variants = String(answer == null ? "" : answer).split(/[;；]/).filter(x => x.trim());
+  if (!variants.length) return v === norm(answer);
+  if (v === norm(answer)) return true;
+  return variants.some(x => norm(x) === v);
+}
 function starIcon() { return '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 4l2.6 5.3 5.9.9-4.3 4.2 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 10.2l5.9-.9z"/></svg>'; }
 function iconBack() { return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M15 6l-6 6 6 6"/></svg>'; }
 function iconNext() { return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 6l6 6-6 6"/></svg>'; }
@@ -581,7 +592,7 @@ function renderFill(q) {
     h += '<div class="fill-row"><label>' + (blanks.length > 1 ? (labels[i] || ("第" + (i + 1) + "空")) : "答案") + '</label>'
       + '<input data-blank="' + i + '" placeholder="输入答案" autocomplete="off" '
       + (S.answered ? "disabled" : "") + ' value="' + esc((S.inputs && S.inputs[i]) || "") + '">'
-      + (S.answered ? '<span class="mark">' + (norm((S.inputs && S.inputs[i]) || "") === norm(b) ? "对" : "错") + '</span>' : '')
+      + (S.answered ? '<span class="mark">' + (blankMatch((S.inputs && S.inputs[i]) || "", b) ? "对" : "错") + '</span>' : '')
       + '</div>';
   });
   h += '</div>';
@@ -636,6 +647,8 @@ function pick(k) {
   const ok = k === q.a;
   S.history[q.id] = { correct: ok };
   ok ? S.wrong.delete(q.id) : S.wrong.add(q.id);
+  // 在错题本里答对时，把这题临时钉住，避免它立刻从列表消失把下一题顶上来
+  if (ok && S.mode === "wrong") S.pinned = q.id;
   save(); render();
 }
 function checkFill() {
@@ -647,27 +660,39 @@ function checkFill() {
   });
   if (S.inputs.every(v => !v.trim())) return;
   S.answered = true;
-  const ok = blanks.every((b, i) => norm(S.inputs[i]) === norm(b));
+  const ok = blanks.every((b, i) => blankMatch(S.inputs[i], b));
   S.history[q.id] = { correct: ok };
   ok ? S.wrong.delete(q.id) : S.wrong.add(q.id);
+  if (ok && S.mode === "wrong") S.pinned = q.id;
   save(); render();
 }
 function reveal() { const q = cur(); if (!q) return; S.shown = true; render(); }
+function resetAnswer() { S.answered = false; S.sel = null; S.inputs = null; S.shown = false; }
 function step(d) {
-  const p = pool(); const n = S.idx + d;
-  if (n < 0 || n >= p.length) return;
-  S.idx = n; S.answered = false; S.sel = null; S.inputs = null; S.shown = false; render();
+  const hadPin = !!S.pinned;
+  S.pinned = null;
+  let p = pool();
+  if (!p.length) { S.idx = 0; resetAnswer(); render(); return; }
+  // 刚答对的那题已从错题本/收藏里移除，索引不变就正好指向“原来的下一题”
+  let n = hadPin ? S.idx + d - (d > 0 ? 1 : 0) : S.idx + d;
+  if (n < 0 || n >= p.length) {
+    if (hadPin) { S.idx = Math.max(0, Math.min(p.length - 1, n)); resetAnswer(); render(); }
+    return;
+  }
+  S.idx = n; resetAnswer(); render();
 }
 function jump(n) {
-  const p = pool(); if (!p.length) return;
+  S.pinned = null;
+  const p = pool(); if (!p.length) { S.idx = 0; resetAnswer(); render(); return; }
   S.idx = Math.max(0, Math.min(p.length - 1, n - 1));
-  S.answered = false; S.sel = null; S.inputs = null; S.shown = false; render();
+  resetAnswer(); render();
 }
 function goMode(m) {
-  if (m === "subject") { save(); S.mode = "subject"; render(); return; }
+  if (m === "subject") { save(); S.mode = "subject"; S.pinned = null; render(); return; }
   if (!subject()) { S.mode = "subject"; return render(); }
-  if (m === "chapter") { S.ch = null; S.mode = "chapter"; render(); return; }
+  if (m === "chapter") { S.ch = null; S.mode = "chapter"; S.pinned = null; render(); return; }
   S.mode = m; S.idx = 0; S.answered = false; S.sel = null; S.inputs = null; S.shown = false;
+  S.pinned = null;
   if (m === "random") S.cache = null;
   render();
 }
@@ -678,18 +703,22 @@ function enterSubject(id) {
   render();
 }
 function enterChapter(id) {
-  S.ch = id; S.mode = "chapter"; S.idx = 0; S.answered = false; S.sel = null; S.inputs = null; S.shown = false; render();
+  S.ch = id; S.mode = "chapter"; S.idx = 0; S.answered = false; S.sel = null; S.inputs = null; S.shown = false;
+  S.pinned = null; render();
 }
 function toggleType(t) {
   S.filter.has(t) ? S.filter.delete(t) : S.filter.add(t);
   if (!S.filter.size) S.filter = new Set(subject().types);
-  S.idx = 0; S.answered = false; S.sel = null; render();
+  S.idx = 0; S.answered = false; S.sel = null; S.pinned = null; render();
 }
 function star() {
   const q = cur(); if (!q) return;
-  S.starred.has(q.id) ? S.starred.delete(q.id) : S.starred.add(q.id);
+  const had = S.starred.has(q.id);
+  had ? S.starred.delete(q.id) : S.starred.add(q.id);
+  // 在收藏夹里取消收藏时把这题钉住，避免列表缩短自动跳到下一题
+  if (had && S.mode === "starred") S.pinned = q.id;
   save();
-  toast(S.starred.has(q.id) ? "已收藏" : "已取消收藏");
+  toast(had ? "已取消收藏" : "已收藏");
   render();
 }
 
